@@ -40,6 +40,8 @@ export async function start() {
   const ws = new ControlServer({ httpServer: server, tlsServer: httpServer.tlsServer, devices, pairing, input, audio, log });
   ws.start();
   appState.ws = ws;
+  // La API admin puede cerrar sesiones WS (reconectar / revocar).
+  httpServer.kickDevice = (deviceId) => ws.disconnectDevice(deviceId);
 
   const { hostname, httpHostname } = httpServer.getUrls();
   log('info', `Remote Control Hub en ${hostname}`);

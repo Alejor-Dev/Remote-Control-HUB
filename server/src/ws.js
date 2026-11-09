@@ -63,15 +63,20 @@ export class ControlServer {
     const servers = [this.httpServer, this.tlsServer].filter(Boolean);
     for (const server of servers) {
       const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_TEXT_PAYLOAD });
-      wss.on('connection', (ws) => this.#onConnection(ws));
+      wss.on('connection', (ws, req) => this.#onConnection(ws, req));
       this.wssList.push(wss);
     }
     this.#heartbeatLoop = setInterval(() => this.#checkHealth(), 15_000);
     this.#heartbeatLoop.unref?.();
   }
 
-  #onConnection(ws) {
-    const ctx = { deviceId: null, allow: makeRateLimiter() };
+  #onConnection(ws, req) {
+    const remote = req?.socket?.remoteAddress || '';
+    const ctx = {
+      deviceId: null,
+      address: remote.replace(/^::ffff:/, ''),
+      allow: makeRateLimiter(),
+    };
     this.sockets.set(ws, ctx);
     ws.isAlive = true;
     ws.on('pong', () => (ws.isAlive = true));
@@ -165,6 +170,7 @@ export class ControlServer {
     }
     ctx.deviceId = device.id;
     device.connected = true;
+    if (ctx.address) device.address = ctx.address;
     this.devices.markSeen(device.id);
     this.#send(ws, {
       t: 'welcome',
@@ -172,7 +178,7 @@ export class ControlServer {
       perms: { ...device.perms },
       audioFormat: { ...AUDIO_FORMAT },
     });
-    this.log('info', `[ws] dispositivo autorizado conectado: ${device.name}`);
+    this.log('info', `[ws] dispositivo autorizado conectado: ${device.name} (${device.address || 'IP desconocida'})`);
   }
 
   #dispatchInput(ctx, frame) {
@@ -268,6 +274,21 @@ export class ControlServer {
       if (d) d.connected = false;
       this.log('info', `[ws] dispositivo desconectado: ${ctx.deviceId}`);
     }
+  }
+
+  // Cierra las conexiones activas de un dispositivo. El cliente movil
+  // reconecta solo (con backoff) usando su token; tras revocar, el hello
+  // sera rechazado.
+  disconnectDevice(deviceId, reason = 'reconexion solicitada desde la PC') {
+    let closed = 0;
+    for (const [ws, ctx] of this.sockets) {
+      if (ctx.deviceId !== deviceId) continue;
+      try {
+        ws.close(4001, String(reason).slice(0, 120));
+        closed += 1;
+      } catch {}
+    }
+    return closed;
   }
 
   #checkHealth() {

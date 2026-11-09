@@ -10,6 +10,9 @@ export class DeviceManager {
   constructor() {
     this.store = new JsonStore('devices.json', { devices: [] });
     this.devices = this.store.state.devices;
+    // 'connected' es estado de runtime: un proceso nuevo arranca siempre
+    // desconectado, aunque el archivo se haya guardado durante una sesion.
+    for (const d of this.devices) d.connected = false;
     this.byId = new Map(this.devices.map((d) => [d.id, d]));
   }
 
@@ -43,10 +46,13 @@ export class DeviceManager {
   }
 
   list() {
-    return this.devices.map(({ id, name, createdAt, perms }) => ({
+    return this.devices.map(({ id, name, createdAt, lastSeen, address, connected, perms }) => ({
       id,
       name,
       createdAt,
+      lastSeen: lastSeen || null,
+      address: address || null,
+      connected: !!connected,
       perms: { ...perms },
     }));
   }
@@ -76,13 +82,15 @@ export class DeviceManager {
     return true;
   }
 
-  // Poda sesiones sin token (revocadas) o viejas.
+  // Poda sesiones sin token (revocadas) o viejas. Un dispositivo emparejado
+  // pero que aun no se conecto no tiene lastSeen: se usa createdAt para no
+  // borrarlo antes de que pueda usarse.
   cleanup() {
     const ttl = config.sessionTtlDays * 86400_000;
     const now = Date.now();
     const before = this.devices.length;
     this.devices = this.devices.filter(
-      (d) => d.tokenHash && d.lastSeen && now - d.lastSeen <= ttl,
+      (d) => d.tokenHash && now - (d.lastSeen || d.createdAt || 0) <= ttl,
     );
     if (this.devices.length !== before) {
       this.byId = new Map(this.devices.map((d) => [d.id, d]));
@@ -90,7 +98,11 @@ export class DeviceManager {
     }
   }
 
+  // Guarda el estado actual. Se sincroniza store.state.devices con this.devices
+  // porque cleanup()/filter() reemplazan la referencia del array; sin esto se
+  // escribia en disco la lista vieja (vacia). 'connected' no se persiste.
   persist() {
+    this.store.state.devices = this.devices.map(({ connected, ...rest }) => rest);
     this.store.save();
   }
 }

@@ -107,6 +107,19 @@ Se abre el **panel de la PC** en el navegador (o entrá a `http://IP_LAN:8742`).
 4. En el celular: tocá **Ya lo aprobé en la PC**.
 5. Ya podés usar Touchpad, Teclado, Micrófono y Multimedia.
 
+### Estado de dispositivos y reconexión
+
+- Los dispositivos emparejados **se guardan** en `server/data/devices.json`
+  (token hasheado) y **sobreviven a reinicios** del servidor. Se depuran recién
+  tras `RCH_SESSION_TTL_DAYS` (30 por defecto) sin uso.
+- El panel muestra el estado real de cada dispositivo (`conectado`/`desconectado`),
+  su **IP** y la **última actividad**. Se refresca cada 2 s con `GET /api/live`
+  (endpoint liviano; `/api/status` queda para el refresco completo).
+- **Reconectar** (`POST /api/devices/:id/disconnect`): cierra la sesión WebSocket
+  activa; la PWA vuelve a conectarse sola con su token (backoff automático).
+- **Revocar** (`POST /api/devices/:id/revoke`): elimina el dispositivo **y corta
+  su sesión activa** en el acto.
+
 ### Probarlo sin tocar la PC (modo prueba/dry-run)
 
 ```powershell

@@ -168,6 +168,17 @@ export class HttpServer {
         });
       }
 
+      if (req.method === 'GET' && p === '/api/live') {
+        return this.#guardAdmin(req, res, async () => {
+          this.#json(res, 200, {
+            running: true,
+            uptime: Date.now() - this.startedAt,
+            pending: this.pairing.list(),
+            devices: this.devices.list(),
+          });
+        });
+      }
+
       if (req.method === 'GET' && p === '/api/status') {
         return this.#guardAdmin(req, res, async () => {
           const { ips, hostname } = this.getUrls();
@@ -249,13 +260,25 @@ export class HttpServer {
         });
       }
 
+      if (req.method === 'POST' && p.startsWith('/api/devices/') && p.endsWith('/disconnect')) {
+        return this.#guardAdmin(req, res, async () => {
+          const id = p.split('/')[3];
+          if (!this.devices.get(id)) return this.#json(res, 400, { error: 'dispositivo inexistente' });
+          const closed = this.kickDevice ? this.kickDevice(id) : 0;
+          this.log('info', `[http] reconexion forzada: ${id} (${closed} socket/s cerrados)`);
+          this.#json(res, 200, { ok: true, closed });
+        });
+      }
+
       if (req.method === 'POST' && p.startsWith('/api/devices/') && p.endsWith('/revoke')) {
         return this.#guardAdmin(req, res, async () => {
           const id = p.split('/')[3];
           const ok = this.devices.revoke(id);
           if (!ok) return this.#json(res, 400, { error: 'dispositivo inexistente' });
-          this.log('info', `[http] dispositivo revocado: ${id}`);
-          this.#json(res, 200, { ok: true });
+          // Cortar la sesion activa: un token revocado no debe seguir operando.
+          const closed = this.kickDevice ? this.kickDevice(id) : 0;
+          this.log('info', `[http] dispositivo revocado: ${id} (${closed} socket/s cerrados)`);
+          this.#json(res, 200, { ok: true, closed });
         });
       }
 

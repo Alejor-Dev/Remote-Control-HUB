@@ -143,7 +143,12 @@
       return n + ' B';
     }
 
+    let pairingSig = '';
+
     function renderPairing(st) {
+      const sig = JSON.stringify(st.pending);
+      if (sig === pairingSig) return;
+      pairingSig = sig;
       const box = $('pairingBox');
       if (!st.pending.length) {
         box.innerHTML = '<div class="empty">Sin solicitudes pendientes.</div>';
@@ -179,23 +184,47 @@
       }
     }
 
+    let devicesSig = '';
+
     function renderDevices(st) {
+      // Evita re-renderizar (y perder foco/clics) si nada cambio. El timestamp
+      // se agrupa en bloques de 30s para que "visto hace X" siga avanzando.
+      const bucket = st.devices.some((d) => !d.connected) ? Math.floor(Date.now() / 30000) : 0;
+      const sig = JSON.stringify(st.devices) + '|' + bucket;
+      if (sig === devicesSig) return;
+      devicesSig = sig;
       const tbody = $('devices');
       tbody.innerHTML = '';
       $('devicesEmpty').style.display = st.devices.length ? 'none' : '';
+      const ago = (ms) => {
+        if (!ms) return 'nunca';
+        const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+        if (s < 60) return `hace ${s}s`;
+        if (s < 3600) return `hace ${Math.round(s / 60)} min`;
+        if (s < 86400) return `hace ${Math.round(s / 3600)} h`;
+        return `hace ${Math.round(s / 86400)} d`;
+      };
       for (const d of st.devices) {
         const tr = document.createElement('tr');
         const perms = (name, label) => `
           <label class="switch">
             <input type="checkbox" data-perm="${name}" data-id="${d.id}" ${d.perms[name] ? 'checked' : ''} /> ${label}
           </label>`;
+        const meta = [
+          d.id.slice(0, 12) + '…',
+          d.address || 'sin IP',
+          d.connected ? 'ahora' : `visto ${ago(d.lastSeen)}`,
+        ].join(' · ');
         tr.innerHTML = `
-          <td><b>${d.name}</b><div class="muted" style="font-size:11px">${d.id.slice(0, 12)}…</div></td>
+          <td><b>${d.name}</b><div class="muted" style="font-size:11px">${meta}</div></td>
           <td><span class="badge ${d.connected ? 'on' : 'off'}">${d.connected ? 'conectado' : 'desconectado'}</span></td>
           <td>${perms('mouse', 'Ratón')}</td>
           <td>${perms('keyboard', 'Teclado')}</td>
           <td>${perms('audio', 'Audio')}</td>
-          <td><button class="btn danger" data-revoke="${d.id}">Revocar</button></td>`;
+          <td><div class="flex">
+            ${d.connected ? `<button class="btn" data-reconnect="${d.id}" title="Cierra la sesion actual; el celular se reconecta solo">Reconectar</button>` : ''}
+            <button class="btn danger" data-revoke="${d.id}">Revocar</button>
+          </div></td>`;
         tbody.appendChild(tr);
       }
       for (const t of tbody.querySelectorAll('[data-perm]')) {
@@ -206,10 +235,22 @@
           });
         });
       }
+      for (const b of tbody.querySelectorAll('[data-reconnect]')) {
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          b.textContent = 'Reconectando…';
+          try {
+            await api(`/api/devices/${b.dataset.reconnect}/disconnect`, 'POST', {});
+          } finally {
+            setTimeout(refreshLive, 1200);
+          }
+        });
+      }
       for (const b of tbody.querySelectorAll('[data-revoke]')) {
         b.addEventListener('click', async () => {
           if (!confirm('¿Revocar este dispositivo?')) return;
           await api(`/api/devices/${b.dataset.revoke}/revoke`, 'POST', {});
+          devicesSig = '';
           refresh();
         });
       }
@@ -252,13 +293,33 @@
       }
     }
 
+    // Estado en vivo: endpoint liviano que no lanza PowerShell como /api/status.
+    async function refreshLive() {
+      if (document.hidden) return;
+      try {
+        const st = await api('/api/live');
+        $('pill').textContent = 'servidor activo';
+        $('pill').className = 'pill ok';
+        $('uptime').textContent = 'activo ' + (Math.round(st.uptime / 1000 / 60)) + ' min';
+        renderPairing(st);
+        renderDevices(st);
+      } catch (e) {
+        $('pill').textContent = 'sin conexión';
+        $('pill').className = 'pill warn';
+      }
+    }
+
     $('btnStop').addEventListener('click', async () => {
       if (!confirm('¿Detener el servidor?')) return;
       await api('/api/server/stop', 'POST', {});
     });
 
     refresh();
-    setInterval(refresh, 2000);
+    setInterval(refreshLive, 2000);
+    setInterval(refresh, 10000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshLive();
+    });
   </script>
 </body>
 </html>
