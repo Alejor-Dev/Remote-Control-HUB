@@ -2,9 +2,15 @@ import { WebSocketServer } from 'ws';
 import {
   ALLOWED_INPUT_MESSAGES,
   AUDIO_FORMAT,
+  BINARY_KIND,
   MAX_AUDIO_CHUNK,
+  MAX_BINARY_CHUNK,
+  MAX_SCREEN_CHUNK,
   MAX_TEXT_PAYLOAD,
+  SCREEN_LIMITS,
 } from '../../shared/protocol.js';
+import { config } from './config.js';
+import { normalizeOpenUrl, openOnPc } from './system/open.js';
 
 const MEDIA_KEYS = Object.freeze({
   'media.playpause': 'mediaplaypause',
@@ -45,13 +51,29 @@ function makeRateLimiter(maxPerSec = 200, burst = 400) {
 }
 
 export class ControlServer {
-  constructor({ httpServer, tlsServer = null, devices, pairing, input, audio, log = () => {} }) {
+  constructor({
+    httpServer,
+    tlsServer = null,
+    devices,
+    pairing,
+    input,
+    audio,
+    mediaAudio = null,
+    screenHub,
+    mirror,
+    onOpen = null,
+    log = () => {},
+  }) {
     this.httpServer = httpServer;
     this.tlsServer = tlsServer;
     this.devices = devices;
     this.pairing = pairing;
     this.input = input;
     this.audio = audio;
+    this.mediaAudio = mediaAudio;
+    this.screenHub = screenHub;
+    this.mirror = mirror;
+    this.onOpen = onOpen;
     this.log = log;
     this.sockets = new Map(); // ws -> { deviceId, allow }
     this.wssList = [];
@@ -62,7 +84,12 @@ export class ControlServer {
   start() {
     const servers = [this.httpServer, this.tlsServer].filter(Boolean);
     for (const server of servers) {
-      const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_TEXT_PAYLOAD });
+      const wss = new WebSocketServer({
+        server,
+        path: '/ws',
+        // Los frames de pantalla (JPEG) pueden superar el limite de audio.
+        maxPayload: MAX_BINARY_CHUNK,
+      });
       wss.on('connection', (ws, req) => this.#onConnection(ws, req));
       this.wssList.push(wss);
     }
@@ -101,12 +128,10 @@ export class ControlServer {
       return;
     }
 
-    // Frames binarios = audio PCM de un dispositivo autorizado.
+    // Frames binarios: 1 byte de tipo + payload (audio, pantalla o audio del
+    // celular). Los clientes viejos mandaban PCM crudo sin cabecera.
     if (isBinary) {
-      if (!ctx.deviceId || !this.devices.get(ctx.deviceId)?.perms?.audio || data.length > MAX_AUDIO_CHUNK) {
-        return;
-      }
-      this.audio.write(data);
+      this.#handleBinary(ctx, data);
       return;
     }
 
@@ -156,6 +181,28 @@ export class ControlServer {
       case 'media.stop':
         this.#dispatchMedia(ctx, frame.t);
         break;
+      case 'screen.start':
+        this.#handleScreenStart(ws, ctx);
+        break;
+      case 'screen.stop':
+        this.screenHub?.setActive(ctx.deviceId, false);
+        this.mediaAudio?.stop();
+        break;
+      case 'screen.mirror.start':
+        void this.#handleMirrorStart(ws, ctx, frame);
+        break;
+      case 'screen.mirror.stop':
+        this.#send(ws, { t: 'screen.mirror.result', action: 'stop', ...(this.mirror?.stop() || { ok: false, error: 'espejo no disponible' }) });
+        break;
+      case 'media.open':
+        void this.#handleOpen(ws, ctx, frame, 'pc');
+        break;
+      case 'media.open.phone':
+        void this.#handleOpen(ws, ctx, frame, 'phone');
+        break;
+      case 'media.nowplaying':
+        if (ctx.deviceId) this.screenHub?.setNowPlaying({ ...frame, source: frame.source || 'phone' });
+        break;
       default:
         this.#dispatchInput(ctx, frame);
     }
@@ -177,8 +224,95 @@ export class ControlServer {
       deviceId: device.id,
       perms: { ...device.perms },
       audioFormat: { ...AUDIO_FORMAT },
+      screenLimits: { ...SCREEN_LIMITS },
+      binaryKinds: { ...BINARY_KIND },
     });
     this.log('info', `[ws] dispositivo autorizado conectado: ${device.name} (${device.address || 'IP desconocida'})`);
+  }
+
+  #handleBinary(ctx, data) {
+    if (!ctx.deviceId || !data || data.length < 2) return;
+    const device = this.devices.get(ctx.deviceId);
+    if (!device) return;
+
+    const kind = data[0];
+    const body = data.subarray(1);
+
+    if (kind === BINARY_KIND.SCREEN && body[0] === 0xff && body[1] === 0xd8) {
+      if (!device.perms?.screen) return;
+      if (body.length > MAX_SCREEN_CHUNK) return;
+      this.screenHub?.push(device.id, body);
+      return;
+    }
+
+    if (kind === BINARY_KIND.MEDIA_AUDIO) {
+      if (!device.perms?.audio) return;
+      if (body.length > MAX_AUDIO_CHUNK) return;
+      this.mediaAudio?.write(body);
+      return;
+    }
+
+    // Audio del microfono (o cliente viejo sin cabecera).
+    const pcm = kind === BINARY_KIND.AUDIO ? body : data;
+    if (!device.perms?.audio || pcm.length > MAX_AUDIO_CHUNK) return;
+    this.audio.write(pcm);
+  }
+
+  #handleScreenStart(ws, ctx) {
+    const device = this.devices.get(ctx.deviceId);
+    if (!device?.perms?.screen) {
+      this.#send(ws, { t: 'screen.error', error: 'permiso de pantalla desactivado en la PC' });
+      return;
+    }
+    this.screenHub?.setActive(device.id, true);
+    this.#send(ws, { t: 'screen.ready', ...SCREEN_LIMITS });
+  }
+
+  async #handleMirrorStart(ws, ctx, frame) {
+    const device = this.devices.get(ctx.deviceId);
+    if (!device?.perms?.screen) {
+      this.#send(ws, { t: 'screen.mirror.result', action: 'start', ok: false, error: 'permiso de pantalla desactivado en la PC' });
+      return;
+    }
+    if (!this.mirror) {
+      this.#send(ws, { t: 'screen.mirror.result', action: 'start', ok: false, error: 'espejo no disponible en el servidor' });
+      return;
+    }
+    try {
+      const result = await this.mirror.start({ serial: frame.serial || null, audio: frame.audio !== false });
+      this.#send(ws, { t: 'screen.mirror.result', action: 'start', ...result });
+    } catch (err) {
+      this.#send(ws, { t: 'screen.mirror.result', action: 'start', ok: false, error: err.message });
+    }
+  }
+
+  async #handleOpen(ws, ctx, frame, target) {
+    const device = this.devices.get(ctx.deviceId);
+    if (!device || !device.perms?.keyboard) {
+      this.#send(ws, { t: 'media.open.result', target, ok: false, error: 'sin permiso de teclado' });
+      return;
+    }
+    const url = normalizeOpenUrl(frame.url);
+    if (!url) {
+      this.#send(ws, { t: 'media.open.result', target, ok: false, error: 'enlace inválido' });
+      return;
+    }
+    try {
+      let result;
+      if (target === 'phone') {
+        result = this.mirror
+          ? await this.mirror.openOnPhone(url)
+          : { ok: false, error: 'adb no disponible' };
+      } else {
+        result = openOnPc(url, { dryRun: config.openDryRun, log: this.log });
+        if (this.onOpen) {
+          this.onOpen({ url, at: Date.now(), deviceId: device.id });
+        }
+      }
+      this.#send(ws, { t: 'media.open.result', target, url, ...result });
+    } catch (err) {
+      this.#send(ws, { t: 'media.open.result', target, url, ok: false, error: err.message });
+    }
   }
 
   #dispatchInput(ctx, frame) {
@@ -272,6 +406,10 @@ export class ControlServer {
     if (ctx.deviceId) {
       const d = this.devices.get(ctx.deviceId);
       if (d) d.connected = false;
+      const stillOpen = [...this.sockets.values()].some((c) => c.deviceId === ctx.deviceId);
+      if (!stillOpen && this.screenHub?.deviceId === ctx.deviceId) {
+        this.screenHub.setActive(ctx.deviceId, false);
+      }
       this.log('info', `[ws] dispositivo desconectado: ${ctx.deviceId}`);
     }
   }

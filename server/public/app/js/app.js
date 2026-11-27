@@ -1,4 +1,4 @@
-import { state, saveHost, saveDeviceName, saveToken, clearToken, setTransport } from './core.js';
+import { state, saveHost, saveDeviceName, saveToken, clearToken, setTransport, send } from './core.js';
 import { get, set } from './store.js';
 import { Transport } from './ws.js';
 import { pairRequest, pairConfirm } from './api.js';
@@ -6,6 +6,7 @@ import { emit, on } from './bus.js';
 import { initTouchpad } from './views/touchpad.js';
 import { initKeyboard } from './views/keyboard.js';
 import { initMic } from './views/mic.js';
+import { initScreen } from './views/screen.js';
 import { initMedia } from './views/media.js';
 import { initSettings } from './views/settings.js';
 
@@ -16,6 +17,26 @@ const statusSub = document.getElementById('statusSub');
 
 let transport = null;
 let heartbeat = null;
+
+// Web Share Target: YouTube/YouTube Music -> "Compartir -> Remote Control Hub".
+// El navegador abre /app/share?url=...; se guarda el enlace y, al conectar, se
+// manda a la PC para que lo abra.
+function takeSharedUrl() {
+  try {
+    const q = new URLSearchParams(location.search);
+    const raw = q.get('url') || q.get('text') || q.get('title') || '';
+    const match = raw.match(/https?:\/\/[^\s"'<>]+/i);
+    if (!match) return null;
+    const url = match[0].replace(/[),.;]+$/, '');
+    history.replaceState(null, '', location.pathname);
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+const sharedUrl = takeSharedUrl();
+if (sharedUrl) state.sharedUrl = sharedUrl;
 
 function setStatus(mode, title, sub) {
   statusDot.className = 'dot ' + mode; // on | working | (off)
@@ -67,8 +88,15 @@ function handleWelcome(msg) {
   state.connected = true;
   state.perms = msg.perms || state.perms;
   state.audioFormat = msg.audioFormat || state.audioFormat;
+  state.screenLimits = msg.screenLimits || state.screenLimits;
   setStatus('on', 'Remote Control Hub', 'Conectado · ' + state.deviceName);
   if (!overlay.classList.contains('hidden')) hideOverlay();
+
+  if (state.sharedUrl && state.perms.keyboard) {
+    send({ t: 'media.open', url: state.sharedUrl });
+    setStatus('on', 'Remote Control Hub', 'Abriendo el enlace en la PC…');
+    state.sharedUrl = null;
+  }
 }
 
 function handleWsMessage(msg) {
@@ -169,8 +197,16 @@ function boot() {
   initTouchpad();
   initKeyboard(document.getElementById('view-keyboard'));
   initMic(document.getElementById('view-mic'));
+  initScreen(document.getElementById('view-screen'));
   initMedia(document.getElementById('view-media'));
   initSettings(document.getElementById('view-settings'));
+
+  // Service worker minimo: habilita instalar la PWA y el Share Target.
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/app/sw.js').catch(() => {});
+    });
+  }
 
   for (const btn of document.querySelectorAll('.nav button')) {
     btn.addEventListener('click', () => switchView(btn.dataset.view));

@@ -1,7 +1,7 @@
 {
   "name": "remote-control-hub-server",
-  "version": "0.1.0",
-  "description": "Servidor PC de Remote Control Hub: celular como control remoto (teclado, mouse, microfono)",
+  "version": "0.2.0",
+  "description": "Servidor PC de Remote Control Hub: celular como control remoto (teclado, mouse, microfono, pantalla y audio)",
   "type": "module",
   "private": true,
   "engines": {

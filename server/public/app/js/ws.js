@@ -88,12 +88,19 @@ export class Transport {
     }
   }
 
-  sendAudio(buffer) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      try {
-        this.ws.send(buffer);
-      } catch {}
-    }
+  sendBinary(kind, data) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const frame = new Uint8Array(bytes.length + 1);
+    frame[0] = kind;
+    frame.set(bytes, 1);
+    try {
+      this.ws.send(frame);
+    } catch {}
+  }
+
+  bufferedAmount() {
+    return this.ws?.bufferedAmount || 0;
   }
 
   stop() {

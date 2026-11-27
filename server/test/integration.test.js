@@ -146,6 +146,9 @@ async function main() {
       RCH_INPUT_DRY_RUN: 'true',
       RCH_AUDIO_DRY_RUN: 'true',
       RCH_OPEN_BROWSER: 'false',
+      RCH_OPEN_DRY_RUN: 'true',
+      RCH_MIRROR: 'false',
+      RCH_NOWPLAYING_POLL_MS: '600000',
       RCH_LOG_LEVEL: 'error',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -215,6 +218,8 @@ async function main() {
     const welcome = await c.next((m) => m.t === 'welcome');
     ok(!!welcome && welcome.deviceId === devId, 'handshake autentica y da welcome');
     ok(welcome.perms.mouse === true && welcome.perms.keyboard === true && welcome.perms.audio === true, 'permisos por defecto activados');
+    ok(welcome.perms.screen === true, 'permiso de pantalla activado por defecto');
+    ok(welcome.screenLimits?.maxWidth > 0, 'welcome incluye limites de pantalla');
 
     c.ws.send(JSON.stringify({ t: 'heartbeat' }));
     const pong = await c.next((m) => m.t === 'pong');
@@ -254,8 +259,11 @@ async function main() {
 
     const chunk1 = pcmChunk(440, 4096);
     const chunk2 = pcmChunk(880, 4096);
+    const chunk3 = pcmChunk(330, 2048);
     c.ws.send(chunk1);
     c.ws.send(chunk2);
+    // Formato nuevo: 1 byte de tipo (AUDIO) + PCM.
+    c.ws.send(Buffer.concat([Buffer.from([1]), chunk3]));
     await sleep(300);
 
     c.ws.send(JSON.stringify({ t: 'audio.stop' }));
@@ -275,7 +283,7 @@ async function main() {
         continue; // aun bloqueado por el helper, reintentamos
       }
     }
-    ok(captureBytes !== null && captureBytes >= chunk1.length + chunk2.length, `audio capturado en capture.raw (${captureBytes} bytes)`);
+    ok(captureBytes !== null && captureBytes >= chunk1.length + chunk2.length + chunk3.length, `audio capturado en capture.raw (${captureBytes} bytes)`);
 
     const wavPath = path.join(dataDir, 'capture.wav');
     fs.writeFileSync(wavPath, Buffer.concat([wavHeader(captureBytes), fs.readFileSync(capturePath)]));
@@ -283,7 +291,69 @@ async function main() {
     ok(wavCheck.toString('ascii', 0, 4) === 'RIFF' && wavCheck.toString('ascii', 8, 12) === 'WAVE', 'captura envuelta como WAV válido');
     ok(wavCheck.readUInt32LE(24) === 48000, 'WAV a 48 kHz');
 
-    console.log('[FASE 5] seguridad');
+    console.log('[FASE 5] pantalla y enlaces');
+    const screenReady = c.next((m) => m.t === 'screen.ready');
+    c.ws.send(JSON.stringify({ t: 'screen.start' }));
+    const readyScreen = await screenReady;
+    ok(!!readyScreen && readyScreen.maxWidth > 0, 'screen.ready con limites');
+
+    // JPEG mínimo (SOI/EOI) para probar el pipeline sin una imagen real.
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+    c.ws.send(Buffer.concat([Buffer.from([2]), jpeg]));
+    await sleep(300);
+    const frameRes = await fetch(base + '/api/screen/frame');
+    const frameBuf = Buffer.from(await frameRes.arrayBuffer());
+    ok(
+      frameRes.status === 200 && (frameRes.headers.get('content-type') || '').includes('image/jpeg'),
+      'frame JPEG disponible en /api/screen/frame',
+    );
+    ok(frameBuf.equals(jpeg), 'frame recibido intacto');
+
+    const streamRes = await fetch(base + '/api/screen/stream');
+    ok(
+      streamRes.status === 200 &&
+        (streamRes.headers.get('content-type') || '').includes('multipart/x-mixed-replace'),
+      'stream MJPEG disponible',
+    );
+    try {
+      await streamRes.body?.cancel();
+    } catch {}
+
+    await api(`/api/devices/${devId}/toggle`, 'POST', { perm: 'screen', enabled: false });
+    c.ws.send(JSON.stringify({ t: 'screen.start' }));
+    const screenErr = await c.next((m) => m.t === 'screen.error');
+    ok(!!screenErr, 'sin permiso de pantalla se rechaza screen.start');
+    await api(`/api/devices/${devId}/toggle`, 'POST', { perm: 'screen', enabled: true });
+    c.ws.send(JSON.stringify({ t: 'screen.stop' }));
+
+    c.ws.send(JSON.stringify({ t: 'media.open', url: 'https://youtu.be/dQw4w9WgXcQ?t=42' }));
+    const openRes = await c.next((m) => m.t === 'media.open.result');
+    ok(openRes.ok === true && openRes.dryRun === true, 'media.open funciona en dry-run');
+    const stOpen = (await api('/api/status')).data;
+    ok(stOpen.lastOpen?.url?.includes('youtu.be/dQw4w9WgXcQ'), 'la PC registra el enlace abierto');
+
+    c.ws.send(JSON.stringify({ t: 'media.open', url: 'file:///C:/Windows/System32/calc.exe' }));
+    const openBad = await c.next((m) => m.t === 'media.open.result');
+    ok(openBad.ok === false, 'media.open bloquea file://');
+
+    const viewer = await fetch(base + '/screen');
+    const viewerText = await viewer.text();
+    ok(viewer.status === 200 && viewerText.includes('Pantalla del celular'), 'visor /screen servido');
+
+    const sharePage = await fetch(base + '/app/share?url=' + encodeURIComponent('https://youtu.be/abc'));
+    const shareText = await sharePage.text();
+    ok(sharePage.status === 200 && shareText.includes('Touchpad'), 'share target sirve la PWA');
+
+    const manifest = await (await fetch(base + '/app/manifest.webmanifest')).json();
+    ok(manifest.share_target?.action === '/app/share', 'manifest declara share_target');
+
+    const mirrorStatus = await api('/api/mirror/status');
+    ok(
+      mirrorStatus.status === 200 && mirrorStatus.data.enabled === false,
+      'estado del espejo disponible (deshabilitado en test)',
+    );
+
+    console.log('[FASE 6] seguridad');
     const c2 = await openWs(`ws://127.0.0.1:${port}/ws`);
     c2.ws.send(JSON.stringify({ t: 'hello', token: 'token-invalido' }));
     const denied = await c2.next((m) => m.t === 'auth.denied');

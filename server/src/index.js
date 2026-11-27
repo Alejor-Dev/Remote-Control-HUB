@@ -6,6 +6,8 @@ import { AudioSink } from './audio/sink.js';
 import { HttpServer } from './http.js';
 import { ControlServer } from './ws.js';
 import { getLocalIPv4s } from './ip.js';
+import { ScreenHub } from './screen/hub.js';
+import { MirrorManager } from './mirror/manager.js';
 
 const LEVELS = { debug: 10, info: 20, error: 40 };
 const threshold = LEVELS[config.logLevel] ?? LEVELS.info;
@@ -25,6 +27,11 @@ const devices = new DeviceManager();
 const pairing = new PairingManager(devices);
 const input = new InputController(log);
 const audio = new AudioSink(log);
+// Audio de lo que suena en el celular (pantalla compartida). En modo captura
+// se desactiva para no mezclarlo con capture.raw del micrófono.
+const mediaAudio = config.audioDryRun ? null : new AudioSink(log);
+const screenHub = new ScreenHub(log);
+const mirror = new MirrorManager({ log });
 
 export const appState = { http: null, ws: null };
 
@@ -33,11 +40,25 @@ export async function start() {
   devices.cleanup();
   input.start();
 
-  const httpServer = new HttpServer({ devices, pairing, input, audio, log });
+  const httpServer = new HttpServer({ devices, pairing, input, audio, screenHub, mirror, log });
   const server = await httpServer.start();
   appState.http = server;
 
-  const ws = new ControlServer({ httpServer: server, tlsServer: httpServer.tlsServer, devices, pairing, input, audio, log });
+  const ws = new ControlServer({
+    httpServer: server,
+    tlsServer: httpServer.tlsServer,
+    devices,
+    pairing,
+    input,
+    audio,
+    mediaAudio,
+    screenHub,
+    mirror,
+    onOpen: (info) => {
+      httpServer.lastOpen = info;
+    },
+    log,
+  });
   ws.start();
   appState.ws = ws;
   // La API admin puede cerrar sesiones WS (reconectar / revocar).
@@ -64,6 +85,8 @@ function shutdown() {
   log('info', 'apagando...');
   try {
     audio.stop();
+    mediaAudio?.stop();
+    mirror.stop();
     input.stop();
     appState.ws?.stop();
     appState.http?.close();

@@ -1,33 +1,6 @@
-import { state, can, send, sendAudio } from '../core.js';
-import { on, emit } from '../bus.js';
-
-const RATE = 48000;
-const CHANNELS = 1;
-
-// Resampleador lineal simple: Float32 mono -> 48000 Hz.
-function resample(input, inRate) {
-  if (inRate === RATE || input.length < 2) return input;
-  const ratio = inRate / RATE;
-  const out = new Float32Array(Math.max(1, Math.round(input.length / ratio)));
-  for (let i = 0; i < out.length; i++) {
-    const pos = i * ratio;
-    const i0 = Math.floor(pos);
-    const i1 = Math.min(i0 + 1, input.length - 1);
-    const frac = pos - i0;
-    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
-  }
-  return out;
-}
-
-function toInt16(float32) {
-  const buf = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    let s = float32[i] * 32767;
-    s = Math.max(-32768, Math.min(32767, s));
-    buf[i] = s | 0;
-  }
-  return new Uint8Array(buf.buffer);
-}
+import { can, send, sendAudio } from '../core.js';
+import { on } from '../bus.js';
+import { RATE, CHANNELS, resample, toInt16, pcm16Rms } from '../pcm.js';
 
 export function initMic(root) {
   if (!root) return;
@@ -131,7 +104,7 @@ export function initMic(root) {
         const input = e.inputBuffer.getChannelData(0);
         const resampled = resample(input, actualRate);
         const pcm = toInt16(resampled);
-        setMeter(rmsOfFloat32(pcm));
+        setMeter(pcm16Rms(pcm));
         sendAudio(pcm);
       };
 
@@ -141,15 +114,6 @@ export function initMic(root) {
       setStatus('Error de micrófono: ' + err.message, '#ffb3b3');
       cleanupStream();
     }
-  }
-
-  function rmsOfFloat32(int16pcm) {
-    let sum = 0;
-    for (let i = 1; i < int16pcm.length; i += 2) {
-      const s = (int16pcm[i] << 8) | int16pcm[i - 1];
-      sum += s * s;
-    }
-    return Math.sqrt(sum / Math.max(1, int16pcm.length / 2)) / 32768;
   }
 
   function cleanupStream() {

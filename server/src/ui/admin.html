@@ -70,13 +70,47 @@
         <h2>Emparejamiento</h2>
         <div id="pairingBox"><div class="empty">Sin solicitudes pendientes.</div></div>
       </div>
+
+      <div class="card">
+        <h2>Pantalla y audio del celular</h2>
+        <div class="row"><span class="muted">Espejo:</span> <span id="mirrorState">…</span></div>
+        <div class="row"><span class="muted">Celular:</span> <span id="mirrorDevice">—</span></div>
+        <div class="row"><span class="muted">Ahora suena:</span> <span id="nowPlaying">—</span></div>
+        <div class="flex" style="margin-top:10px;flex-wrap:wrap">
+          <button class="btn primary" id="btnMirrorStart">Espejar en la PC</button>
+          <button class="btn" id="btnMirrorStop">Detener</button>
+          <button class="btn" id="btnMirrorView">Abrir visor</button>
+          <button class="btn" id="btnMirrorInstall" style="display:none">Instalar espejo</button>
+        </div>
+        <div id="mirrorMsg" class="muted" style="font-size:12px;margin-top:8px"></div>
+        <div id="screenBox" style="display:none;margin-top:10px">
+          <img id="screenView" alt="Pantalla del celular" style="width:100%;border-radius:10px;background:#000" />
+          <div class="muted" style="font-size:11px;margin-top:4px">Captura enviada desde el navegador del celular.</div>
+        </div>
+        <details style="margin-top:12px">
+          <summary class="muted" style="cursor:pointer;font-size:12px">Conexión por Wi-Fi / requisitos</summary>
+          <div style="margin-top:8px">
+            <input id="mirrorTarget" class="input" placeholder="192.168.1.8:5555" />
+            <div class="flex" style="margin-top:6px">
+              <button class="btn" id="btnMirrorConnect">Conectar</button>
+              <button class="btn" id="btnMirrorPair">Emparejar</button>
+            </div>
+            <input id="mirrorPairCode" class="input" placeholder="Código de 6 dígitos (Android 11+)" />
+            <div class="muted" style="font-size:11px;line-height:1.5">
+              En el celular: Ajustes → Información del teléfono → tocar 7 veces "Número de compilación" →
+              Opciones de desarrollador → Depuración USB. Conectalo por USB y aceptá el cartel.
+              Para Wi-Fi: Depuración inalámbrica → "Emparejar dispositivo con código".
+            </div>
+          </div>
+        </details>
+      </div>
     </section>
 
     <section>
       <div class="card">
         <h2>Dispositivos</h2>
         <table>
-          <thead><tr><th>Dispositivo</th><th>Estado</th><th>Ratón</th><th>Teclado</th><th>Audio</th><th></th></tr></thead>
+          <thead><tr><th>Dispositivo</th><th>Estado</th><th>Ratón</th><th>Teclado</th><th>Audio</th><th>Pantalla</th><th></th></tr></thead>
           <tbody id="devices"></tbody>
         </table>
         <div id="devicesEmpty" class="empty">Todavía no hay dispositivos emparejados.</div>
@@ -126,7 +160,15 @@
         $('tokenModal').classList.remove('hidden');
         throw new Error('token inválido');
       }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {}
+        const err = new Error(data?.error || 'HTTP ' + res.status);
+        err.data = data;
+        throw err;
+      }
       return res.json();
     }
     $('tokenSave').addEventListener('click', async () => {
@@ -221,6 +263,7 @@
           <td>${perms('mouse', 'Ratón')}</td>
           <td>${perms('keyboard', 'Teclado')}</td>
           <td>${perms('audio', 'Audio')}</td>
+          <td>${perms('screen', 'Pantalla')}</td>
           <td><div class="flex">
             ${d.connected ? `<button class="btn" data-reconnect="${d.id}" title="Cierra la sesion actual; el celular se reconecta solo">Reconectar</button>` : ''}
             <button class="btn danger" data-revoke="${d.id}">Revocar</button>
@@ -264,6 +307,108 @@
       $('audioDevices').textContent = a.devices || 'sin info';
     }
 
+    let screenLive = false;
+    let screenToken = null;
+
+    function screenStreamUrl() {
+      const params = new URLSearchParams();
+      if (adminToken) params.set('token', adminToken);
+      params.set('_', String(Date.now()));
+      return '/api/screen/stream?' + params.toString();
+    }
+
+    function renderScreen(st) {
+      const m = st.mirror || {};
+      const running = !!m.running;
+      $('mirrorState').textContent = !m.enabled
+        ? 'deshabilitado'
+        : m.available
+          ? running
+            ? 'activo'
+            : 'listo'
+          : 'no instalado';
+      $('mirrorState').style.color = !m.enabled
+        ? 'var(--muted)'
+        : m.available
+          ? running
+            ? 'var(--ok)'
+            : ''
+          : 'var(--warn)';
+      const devices = m.devices || [];
+      $('mirrorDevice').textContent = running
+        ? `${m.model || m.serial || 'celular'}${m.audioSource ? ' · audio ' + m.audioSource : ''}`
+        : devices.length
+          ? devices.map((d) => `${d.model || d.serial} (${d.state})`).join(' · ')
+          : 'sin celular conectado';
+      const np = st.nowPlaying;
+      $('nowPlaying').textContent =
+        np && (np.title || np.artist)
+          ? `${np.title || ''}${np.artist ? ' — ' + np.artist : ''}${np.playing === false ? ' (pausado)' : ''}`
+          : '—';
+      $('btnMirrorInstall').style.display = m.available ? 'none' : '';
+      $('btnMirrorStop').disabled = !running;
+
+      const live = !!st.screen?.active;
+      const box = $('screenBox');
+      if (live) {
+        box.style.display = 'block';
+        if (!screenLive || screenToken !== adminToken) {
+          screenLive = true;
+          screenToken = adminToken;
+          $('screenView').src = screenStreamUrl();
+        }
+      } else {
+        box.style.display = 'none';
+        if (screenLive) {
+          screenLive = false;
+          $('screenView').removeAttribute('src');
+        }
+      }
+    }
+
+    async function mirrorCall(path, body, okText) {
+      const msg = $('mirrorMsg');
+      msg.textContent = 'Procesando…';
+      msg.style.color = '';
+      try {
+        const r = await api(path, 'POST', body || {});
+        msg.textContent = r.output || r.error || okText || 'Listo';
+        if (r.ok === false) msg.style.color = 'var(--warn)';
+      } catch (e) {
+        msg.textContent = e.data?.output || e.data?.error || e.message;
+        msg.style.color = 'var(--err)';
+      }
+      refresh();
+      refreshLive();
+    }
+
+    $('btnMirrorStart').addEventListener('click', () => mirrorCall('/api/mirror/start', {}, 'Espejo iniciado'));
+    $('btnMirrorStop').addEventListener('click', () => mirrorCall('/api/mirror/stop', {}, 'Espejo detenido'));
+    $('btnMirrorConnect').addEventListener('click', () =>
+      mirrorCall('/api/mirror/connect', { target: $('mirrorTarget').value.trim() }, 'Conectado'),
+    );
+    $('btnMirrorPair').addEventListener('click', () =>
+      mirrorCall(
+        '/api/mirror/pair',
+        { target: $('mirrorTarget').value.trim(), code: $('mirrorPairCode').value.trim() },
+        'Emparejado',
+      ),
+    );
+    $('btnMirrorInstall').addEventListener('click', () => {
+      if (!confirm('Descargar scrcpy (≈11 MB) en la carpeta del servidor?')) return;
+      mirrorCall('/api/mirror/install', {}, 'scrcpy instalado');
+    });
+    $('btnMirrorView').addEventListener('click', () => {
+      const q = adminToken ? '?token=' + encodeURIComponent(adminToken) : '';
+      window.open('/screen' + q, '_blank', 'noopener');
+    });
+    $('screenView').addEventListener('error', () => {
+      if (!screenLive) return;
+      setTimeout(() => {
+        if (screenLive) $('screenView').src = screenStreamUrl();
+      }, 1500);
+    });
+
     async function refresh() {
       try {
         const st = await api('/api/status');
@@ -287,6 +432,7 @@
         renderPairing(st);
         renderDevices(st);
         renderAudio(st);
+        renderScreen(st);
       } catch (e) {
         $('pill').textContent = 'sin conexión';
         $('pill').className = 'pill warn';
@@ -303,6 +449,7 @@
         $('uptime').textContent = 'activo ' + (Math.round(st.uptime / 1000 / 60)) + ' min';
         renderPairing(st);
         renderDevices(st);
+        renderScreen(st);
       } catch (e) {
         $('pill').textContent = 'sin conexión';
         $('pill').className = 'pill warn';

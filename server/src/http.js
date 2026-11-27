@@ -11,6 +11,7 @@ import { listWindowsAudioDevices } from './audio/sink.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_HTML = path.join(__dirname, 'ui', 'admin.html');
+const SCREEN_HTML = path.join(__dirname, 'ui', 'screen.html');
 const APP_DIR = path.join(__dirname, '..', 'public', 'app');
 const SHARED_DIR = path.join(__dirname, '..', '..', 'shared');
 
@@ -27,11 +28,14 @@ const MIME = {
 };
 
 export class HttpServer {
-  constructor({ devices, pairing, input, audio, apps = [], log = () => {} }) {
+  constructor({ devices, pairing, input, audio, screenHub = null, mirror = null, apps = [], log = () => {} }) {
     this.devices = devices;
     this.pairing = pairing;
     this.input = input;
     this.audio = audio;
+    this.screenHub = screenHub;
+    this.mirror = mirror;
+    this.lastOpen = null;
     this.log = log;
     this.startedAt = Date.now();
   }
@@ -109,6 +113,19 @@ export class HttpServer {
     return true;
   }
 
+  // Para <img src> y MJPEG no se pueden mandar headers: se acepta ?token=.
+  #guardAdminQuery(req, res, url, next) {
+    if (config.adminToken) {
+      const token = req.headers['x-admin-token'] || url.searchParams.get('token') || '';
+      if (token !== config.adminToken) {
+        this.#json(res, 401, { error: 'admin_token_required' });
+        return false;
+      }
+    }
+    next();
+    return true;
+  }
+
   #readJson(req) {
     return new Promise((resolve) => {
       let body = '';
@@ -137,6 +154,15 @@ export class HttpServer {
       // --- Admin UI + PWA (estaticos) ---
       if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
         return this.#page(res, ADMIN_HTML);
+      }
+      // Share Target: desde YouTube/YouTube Music "Compartir -> Remote Control
+      // Hub" navega a /app/share?url=...; se sirve la app y su JS abre el link.
+      if (req.method === 'GET' && (p === '/app/share' || p === '/app/share/')) {
+        return this.#page(res, path.join(APP_DIR, 'index.html'), true);
+      }
+      // Visor de la pantalla del celular en ventana aparte.
+      if (req.method === 'GET' && p === '/screen') {
+        return this.#page(res, SCREEN_HTML, true);
       }
       if (req.method === 'GET' && p.startsWith('/app')) {
         let rel = p.slice(4).replace(/\\/g, '/').replace(/^\/+/, '') || 'index.html';
@@ -175,6 +201,10 @@ export class HttpServer {
             uptime: Date.now() - this.startedAt,
             pending: this.pairing.list(),
             devices: this.devices.list(),
+            screen: this.screenHub?.stats() || null,
+            mirror: this.mirror?.summary() || null,
+            nowPlaying: this.screenHub?.nowPlayingInfo() || this.mirror?.cachedNowPlaying() || null,
+            lastOpen: this.lastOpen,
           });
         });
       }
@@ -209,7 +239,112 @@ export class HttpServer {
             },
             mode: { input: config.inputDryRun ? 'dry' : 'live', audio: config.audioDryRun ? 'capture' : 'live' },
             inputEvents,
+            screen: this.screenHub?.stats() || null,
+            mirror: this.mirror?.summary() || null,
+            nowPlaying: this.screenHub?.nowPlayingInfo() || (await this.mirror?.getNowPlaying()) || null,
+            lastOpen: this.lastOpen,
           });
+        });
+      }
+
+      // --- Pantalla del celular ---
+      if (req.method === 'GET' && p === '/api/screen/frame') {
+        return this.#guardAdminQuery(req, res, url, () => {
+          const current = this.screenHub?.current();
+          if (!current) return this.#json(res, 404, { error: 'sin_pantalla' });
+          res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': current.buffer.length,
+            'Cache-Control': 'no-store',
+          });
+          res.end(current.buffer);
+        });
+      }
+
+      if (req.method === 'GET' && p === '/api/screen/stream') {
+        return this.#guardAdminQuery(req, res, url, () => {
+          res.writeHead(200, {
+            'Content-Type': 'multipart/x-mixed-replace; boundary=rchframe',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            Connection: 'keep-alive',
+          });
+          const writeFrame = (buffer) => {
+            if (res.writableEnded) return;
+            try {
+              res.write(`--rchframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${buffer.length}\r\n\r\n`);
+              res.write(buffer);
+              res.write('\r\n');
+            } catch {}
+          };
+          const current = this.screenHub?.current();
+          if (current) writeFrame(current.buffer);
+          const unsubscribe = this.screenHub?.subscribe(writeFrame);
+          req.on('close', () => unsubscribe?.());
+        });
+      }
+
+      if (req.method === 'GET' && p === '/api/mirror/status') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          this.#json(res, 200, await this.mirror.status());
+        });
+      }
+
+      if (req.method === 'POST' && p === '/api/mirror/start') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          const body = (await this.#readJson(req)) || {};
+          const result = await this.mirror.start({ serial: body.serial || null, audio: body.audio !== false });
+          this.#json(res, result.ok ? 200 : 409, result);
+        });
+      }
+
+      if (req.method === 'POST' && p === '/api/mirror/stop') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          this.#json(res, 200, this.mirror.stop());
+        });
+      }
+
+      if (req.method === 'POST' && p === '/api/mirror/connect') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          const body = (await this.#readJson(req)) || {};
+          const result = await this.mirror.connect(body.target);
+          this.#json(res, result.ok ? 200 : 400, result);
+        });
+      }
+
+      if (req.method === 'POST' && p === '/api/mirror/pair') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          const body = (await this.#readJson(req)) || {};
+          const result = await this.mirror.pair(body.target, body.code);
+          this.#json(res, result.ok ? 200 : 400, result);
+        });
+      }
+
+      if (req.method === 'POST' && p === '/api/mirror/open') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          const body = (await this.#readJson(req)) || {};
+          const result = await this.mirror.openOnPhone(body.url);
+          this.#json(res, result.ok ? 200 : 400, result);
+        });
+      }
+
+      if (req.method === 'POST' && p === '/api/mirror/install') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          const result = await this.mirror.install();
+          this.#json(res, result.ok ? 200 : 500, result);
+        });
+      }
+
+      if (req.method === 'GET' && p === '/api/mirror/nowplaying') {
+        return this.#guardAdmin(req, res, async () => {
+          if (!this.mirror) return this.#json(res, 503, { error: 'mirror_unavailable' });
+          this.#json(res, 200, { nowPlaying: await this.mirror.getNowPlaying(true) });
         });
       }
 

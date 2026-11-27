@@ -13,6 +13,17 @@ export class DeviceManager {
     // 'connected' es estado de runtime: un proceso nuevo arranca siempre
     // desconectado, aunque el archivo se haya guardado durante una sesion.
     for (const d of this.devices) d.connected = false;
+    // Migracion: los dispositivos emparejados antes de la funcion de pantalla
+    // no tienen el permiso 'screen'. Se agrega encendido sin tocar los demas.
+    let migrated = false;
+    for (const d of this.devices) {
+      d.perms = d.perms || {};
+      if (!('screen' in d.perms)) {
+        d.perms.screen = true;
+        migrated = true;
+      }
+    }
+    if (migrated) this.persist();
     this.byId = new Map(this.devices.map((d) => [d.id, d]));
   }
 
@@ -24,7 +35,7 @@ export class DeviceManager {
         id: deviceId,
         name: deviceName,
         createdAt: Date.now(),
-        perms: { mouse: true, keyboard: true, audio: true },
+        perms: { mouse: true, keyboard: true, audio: true, screen: true },
       };
       this.devices.push(device);
       this.byId.set(deviceId, device);
