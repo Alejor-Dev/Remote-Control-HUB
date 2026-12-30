@@ -132,6 +132,31 @@ Se abre el **panel de la PC** en el navegador (o entrá a `http://IP_LAN:8742`).
 > celular tocá **Avanzado → Continuar de todos modos** la primera vez, y rehacé
 > el emparejamiento porque el origen cambió.
 
+### Arranque automático con Windows
+
+El script `server/scripts/autostart.ps1` registra una tarea en el Programador de
+tareas de Windows (`RemoteControlHub`) que inicia el servidor en segundo plano
+(sin ventana) al iniciar sesión, con 15 s de demora, log en
+`server/logs/server.log` y hasta 3 reintentos si el proceso falla:
+
+```powershell
+cd server
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 -Action install
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 -Action status
+```
+
+Opciones:
+
+- `-Action remove` — elimina la tarea (y deja de arrancar sola).
+- `-Action start` / `-Action stop` — inicia o detiene el servidor usando la tarea.
+- `-OpenBrowser` (solo en `install`) — además abre el panel en el navegador al iniciar.
+- `-DelaySeconds 30` — cambia la demora del arranque.
+
+Notas: la tarea corre en la sesión interactiva del usuario (no como servicio)
+para poder inyectar teclado/mouse en el escritorio; las variables `RCH_*` del
+entorno se respetan igual que con `npm start`. Para usar TLS al arrancar, definí
+`RCH_TLS=true` como variable de entorno de usuario antes de instalar.
+
 ### Emparejar el celular
 
 1. En el celular abrí `https://IP_LAN:8743/app` (o escaneá el **código QR** del panel, que ya apunta a HTTPS).
