@@ -23,6 +23,11 @@ if (-not $node) {
 # Por defecto el autoarranque no abre el navegador; usar -OpenBrowser para abrirlo.
 if (-not $OpenBrowser) { $env:RCH_OPEN_BROWSER = 'false' }
 
+# HTTPS activado por defecto en el autoarranque: el microfono del celular solo
+# funciona en contexto seguro (https://IP:8743/app). Se puede desactivar con
+# RCH_TLS=false en el entorno.
+if ([string]::IsNullOrEmpty($env:RCH_TLS)) { $env:RCH_TLS = 'true' }
+
 Set-Location $serverDir
 $entry = Join-Path $serverDir 'src\index.js'
 $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'

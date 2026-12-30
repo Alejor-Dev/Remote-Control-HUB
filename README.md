@@ -154,8 +154,9 @@ Opciones:
 
 Notas: la tarea corre en la sesión interactiva del usuario (no como servicio)
 para poder inyectar teclado/mouse en el escritorio; las variables `RCH_*` del
-entorno se respetan igual que con `npm start`. Para usar TLS al arrancar, definí
-`RCH_TLS=true` como variable de entorno de usuario antes de instalar.
+entorno se respetan igual que con `npm start`. El autoarranque activa **HTTPS por
+defecto** (`https://IP_LAN:8743/app`, necesario para el micrófono del celular);
+se puede desactivar definiendo `RCH_TLS=false` en el entorno.
 
 ### Emparejar el celular
 

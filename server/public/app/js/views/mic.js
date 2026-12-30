@@ -66,6 +66,10 @@ export function initMic(root) {
       return;
     }
     if (active) return;
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setStatus('El micrófono requiere HTTPS: abrí https://' + location.hostname + ':8743/app y aceptá el certificado', '#ffb3b3');
+      return;
+    }
     try {
       ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: RATE });
       // Algunos navegadores ignoran sampleRate: consultamos el real.

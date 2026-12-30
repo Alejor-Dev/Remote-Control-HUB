@@ -96,6 +96,7 @@ public static class WaveSink
         if (res != 0) return "ERR:open:" + res;
 
         long delivered = 0, dropped = 0;
+        string error = null;
         byte[] readBuf = new byte[8192];
         try
         {
@@ -103,7 +104,6 @@ public static class WaveSink
             {
                 int n = input.Read(readBuf, 0, readBuf.Length);
                 if (n <= 0) break;
-                delivered += n;
                 // Si hay demasiados buffers pendientes, dropear el chunk para
                 // no inflar la memoria cuando la red va mas rapido que la salida.
                 if (live.Count >= 40) { dropped += n; continue; }
@@ -114,7 +114,8 @@ public static class WaveSink
                 b.dataPin = GCHandle.Alloc(b.data, GCHandleType.Pinned);
                 b.hdr.lpData = b.dataPin.AddrOfPinnedObject();
                 b.hdr.dwBufferLength = (uint)n;
-                b.hdrPin = GCHandle.Alloc(b, GCHandleType.Pinned);
+                // hdr es una struct blittable; Buf (clase) no se puede pinner.
+                b.hdrPin = GCHandle.Alloc(b.hdr, GCHandleType.Pinned);
                 b.hdrPtr = b.hdrPin.AddrOfPinnedObject();
                 waveOutPrepareHeader(hwo, ref b.hdr, (uint)Marshal.SizeOf<WHDR>());
                 lock (gate) { live[b.hdrPtr] = b; }
@@ -122,7 +123,7 @@ public static class WaveSink
                 res = waveOutWrite(hwo, ref b.hdr, (uint)Marshal.SizeOf<WHDR>());
             }
         }
-        catch { }
+        catch (Exception ex) { error = ex.GetType().Name + ":" + ex.Message; }
         finally
         {
             // Esperar drenaje (max 2 s) y cerrar.
@@ -135,7 +136,7 @@ public static class WaveSink
             }
             waveOutClose(hwo);
         }
-        return delivered + ":" + dropped;
+        return delivered + ":" + dropped + (error != null ? "|err:" + error : "");
     }
 
     public static string Devices()

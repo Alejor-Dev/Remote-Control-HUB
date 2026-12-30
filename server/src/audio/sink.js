@@ -79,6 +79,8 @@ export class AudioSink {
     this.running = false;
     this.bytesDelivered = 0;
     this.bytesDropped = 0;
+    this.sessionLogged = false;
+    this.sessionBytes = 0;
   }
 
   async start({ rate = 48000, channels = 1, volume = 1 } = {}) {
@@ -88,6 +90,8 @@ export class AudioSink {
     this.running = true;
     this.bytesDelivered = 0;
     this.bytesDropped = 0;
+    this.sessionLogged = false;
+    this.sessionBytes = 0;
 
     // En modo reproduccion se reutiliza el helper persistente ya vivo.
     if (!config.audioDryRun && this.child && this.child.stdin.writable) {
@@ -113,11 +117,20 @@ export class AudioSink {
     // Evitar que un EPIPE/EOF de un helper caído tumbe a todo el servidor.
     child.on('error', (err) => this.log('error', `[audio] spawn error: ${err.message}`));
     child.stdin.on('error', () => {});
-    child.stdout.on('data', (d) => this.log('debug', `[audio>] ${d.toString().trim()}`));
-    child.stderr.on('data', (d) => this.log('error', `[audio!] ${d.toString().trim()}`));
+    let helperOut = '';
+    child.stdout.on('data', (d) => {
+      helperOut += d.toString();
+      this.log('debug', `[audio>] ${d.toString().trim()}`);
+    });
+    child.stderr.on('data', (d) => {
+      helperOut += d.toString();
+      this.log('error', `[audio!] ${d.toString().trim()}`);
+    });
     child.on('exit', (code) => {
-      this.log('info', `[audio] helper terminado (code=${code})`);
-      this.child = null;
+      const out = helperOut.trim();
+      const failed = /ERR:|err:|Exception/i.test(out);
+      this.log(failed || code !== 0 ? 'error' : 'info', `[audio] helper terminado (code=${code})${out ? ` salida=${out}` : ''}`);
+      if (this.child === child) this.child = null;
     });
     this.child = child;
     this.exitPromise = new Promise((res) => child.once('exit', () => res()));
@@ -144,9 +157,18 @@ export class AudioSink {
 
   write(chunk) {
     if (!this.active) {
+      if (!this.sessionLogged) {
+        this.sessionLogged = true;
+        this.log('error', `[audio] no hay sink activo: audio del celular descartado (${chunk.length} bytes)`);
+      }
       this.bytesDropped += chunk.length;
       return;
     }
+    if (!this.sessionLogged) {
+      this.sessionLogged = true;
+      this.log('info', `[audio] recibiendo audio del celular hacia la PC (primer bloque ${chunk.length} bytes)`);
+    }
+    this.sessionBytes += chunk.length;
     const data = this.volume >= 1 ? chunk : this.#applyGain(chunk, this.volume);
     try {
       this.child.stdin.write(data);
@@ -161,6 +183,9 @@ export class AudioSink {
   // - Captura: cierra stdin para que el helper finalice el archivo .raw.
   stop() {
     this.running = false;
+    if (this.sessionLogged && this.sessionBytes > 0) {
+      this.log('info', `[audio] sesion detenida: ${this.sessionBytes} bytes recibidos del celular`);
+    }
     if (config.audioDryRun && this.child) {
       const child = this.child;
       this.child = null;
