@@ -81,6 +81,10 @@ export class AudioSink {
     this.bytesDropped = 0;
     this.sessionLogged = false;
     this.sessionBytes = 0;
+    this.levelPeak = 0;
+    this.levelSq = 0;
+    this.levelCount = 0;
+    this.levelReportAt = 0;
   }
 
   async start({ rate = 48000, channels = 1, volume = 1 } = {}) {
@@ -92,6 +96,10 @@ export class AudioSink {
     this.bytesDropped = 0;
     this.sessionLogged = false;
     this.sessionBytes = 0;
+    this.levelPeak = 0;
+    this.levelSq = 0;
+    this.levelCount = 0;
+    this.levelReportAt = Date.now() + 2000;
 
     // En modo reproduccion se reutiliza el helper persistente ya vivo.
     if (!config.audioDryRun && this.child && this.child.stdin.writable) {
@@ -169,6 +177,23 @@ export class AudioSink {
       this.log('info', `[audio] recibiendo audio del celular hacia la PC (primer bloque ${chunk.length} bytes)`);
     }
     this.sessionBytes += chunk.length;
+    // Medidor de nivel para diagnostico (PCM 16-bit mono): pico y RMS por ventana.
+    for (let i = 0; i + 1 < chunk.length; i += 2) {
+      const s = chunk.readInt16LE(i);
+      const a = s < 0 ? -s : s;
+      if (a > this.levelPeak) this.levelPeak = a;
+      this.levelSq += s * s;
+      this.levelCount++;
+    }
+    const now = Date.now();
+    if (now >= this.levelReportAt && this.levelCount > 0) {
+      const rms = Math.sqrt(this.levelSq / this.levelCount);
+      this.log('info', `[audio] nivel del celular: pico ${Math.round((this.levelPeak / 32768) * 100)}% rms ${Math.round((rms / 32768) * 100)}%`);
+      this.levelPeak = 0;
+      this.levelSq = 0;
+      this.levelCount = 0;
+      this.levelReportAt = now + 2000;
+    }
     const data = this.volume >= 1 ? chunk : this.#applyGain(chunk, this.volume);
     try {
       this.child.stdin.write(data);
@@ -184,7 +209,8 @@ export class AudioSink {
   stop() {
     this.running = false;
     if (this.sessionLogged && this.sessionBytes > 0) {
-      this.log('info', `[audio] sesion detenida: ${this.sessionBytes} bytes recibidos del celular`);
+      const pico = Math.round((this.levelPeak / 32768) * 100);
+      this.log('info', `[audio] sesion detenida: ${this.sessionBytes} bytes recibidos del celular (ultimo pico ${pico}%)`);
     }
     if (config.audioDryRun && this.child) {
       const child = this.child;

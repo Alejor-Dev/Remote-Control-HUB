@@ -42,9 +42,11 @@ public static class WaveSink
     [DllImport("winmm.dll", EntryPoint = "waveOutOpen")]
     static extern uint waveOutOpen(out IntPtr hwo, uint uDeviceID, ref WFX pwfx, WaveOutProc cb, IntPtr instance, uint fdwOpen);
     [DllImport("winmm.dll")] static extern uint waveOutClose(IntPtr hwo);
-    [DllImport("winmm.dll")] static extern uint waveOutPrepareHeader(IntPtr hwo, ref WHDR pwh, uint cbwh);
-    [DllImport("winmm.dll", EntryPoint = "waveOutUnprepareHeader")] static extern uint waveOutUnprepareHeader(IntPtr hwo, ref WHDR pwh, uint cbwh);
-    [DllImport("winmm.dll")] static extern uint waveOutWrite(IntPtr hwo, ref WHDR pwh, uint cbwh);
+    // Los WHDR viven en memoria no administrada: pasamos su direccion (IntPtr)
+    // para que coincida exactamente con el puntero que llega en WOM_DONE.
+    [DllImport("winmm.dll", EntryPoint = "waveOutPrepareHeader")] static extern uint waveOutPrepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);
+    [DllImport("winmm.dll", EntryPoint = "waveOutUnprepareHeader")] static extern uint waveOutUnprepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);
+    [DllImport("winmm.dll", EntryPoint = "waveOutWrite")] static extern uint waveOutWrite(IntPtr hwo, IntPtr pwh, uint cbwh);
     [DllImport("winmm.dll", EntryPoint = "waveOutGetNumDevs")] static extern uint waveOutGetNumDevs();
     [DllImport("winmm.dll", EntryPoint = "waveOutGetDevCaps", CharSet = CharSet.Ansi)] static extern uint waveOutGetDevCaps(uint uDeviceID, ref WAVEOUTCAPS caps, uint cbwoc);
 
@@ -52,10 +54,7 @@ public static class WaveSink
 
     sealed class Buf
     {
-        public byte[] data;
-        public GCHandle dataPin;
-        public WHDR hdr;
-        public GCHandle hdrPin;
+        public IntPtr dataPtr;
         public IntPtr hdrPtr;
     }
 
@@ -68,12 +67,16 @@ public static class WaveSink
         if (uMsg == WOM_DONE)
         {
             Buf b = null;
-            lock (gate) { if (live.TryGetValue(p1, out b)) live.Remove(p1); }
+            lock (gate)
+            {
+                // p1 (dwParam1) es el puntero al WAVEHDR que se paso a waveOutWrite.
+                if (live.TryGetValue(p1, out b)) live.Remove(p1);
+            }
             if (b != null)
             {
-                waveOutUnprepareHeader(hwo, ref b.hdr, (uint)Marshal.SizeOf<WHDR>());
-                b.dataPin.Free();
-                b.hdrPin.Free();
+                waveOutUnprepareHeader(hwo, b.hdrPtr, (uint)Marshal.SizeOf<WHDR>());
+                Marshal.FreeHGlobal(b.dataPtr);
+                Marshal.FreeHGlobal(b.hdrPtr);
             }
         }
     }
@@ -97,6 +100,8 @@ public static class WaveSink
 
         long delivered = 0, dropped = 0;
         string error = null;
+        const int MAX_LIVE = 40;
+        int hdrSize = Marshal.SizeOf<WHDR>();
         byte[] readBuf = new byte[8192];
         try
         {
@@ -104,23 +109,48 @@ public static class WaveSink
             {
                 int n = input.Read(readBuf, 0, readBuf.Length);
                 if (n <= 0) break;
-                // Si hay demasiados buffers pendientes, dropear el chunk para
-                // no inflar la memoria cuando la red va mas rapido que la salida.
-                if (live.Count >= 40) { dropped += n; continue; }
+                // Presion hacia atras: si la cola de reproduccion esta llena se
+                // espera a que algun buffer termine (no se corta el audio). Solo
+                // se descarta si el dispositivo dejo de consumir durante >2 s.
+                bool room = false;
+                for (int waits = 0; waits < 400; waits++)
+                {
+                    lock (gate) { if (live.Count < MAX_LIVE) { room = true; break; } }
+                    System.Threading.Thread.Sleep(5);
+                }
+                if (!room) { dropped += n; continue; }
 
-                var b = new Buf();
-                b.data = new byte[n];
-                Array.Copy(readBuf, 0, b.data, 0, n);
-                b.dataPin = GCHandle.Alloc(b.data, GCHandleType.Pinned);
-                b.hdr.lpData = b.dataPin.AddrOfPinnedObject();
-                b.hdr.dwBufferLength = (uint)n;
-                // hdr es una struct blittable; Buf (clase) no se puede pinner.
-                b.hdrPin = GCHandle.Alloc(b.hdr, GCHandleType.Pinned);
-                b.hdrPtr = b.hdrPin.AddrOfPinnedObject();
-                waveOutPrepareHeader(hwo, ref b.hdr, (uint)Marshal.SizeOf<WHDR>());
-                lock (gate) { live[b.hdrPtr] = b; }
+                IntPtr dataPtr = Marshal.AllocHGlobal(n);
+                Marshal.Copy(readBuf, 0, dataPtr, n);
+                WHDR hdr = new WHDR();
+                hdr.lpData = dataPtr;
+                hdr.dwBufferLength = (uint)n;
+                IntPtr hdrPtr = Marshal.AllocHGlobal(hdrSize);
+                Marshal.StructureToPtr(hdr, hdrPtr, false);
+
+                res = waveOutPrepareHeader(hwo, hdrPtr, (uint)hdrSize);
+                if (res != 0)
+                {
+                    error = "prepare:" + res;
+                    Marshal.FreeHGlobal(dataPtr);
+                    Marshal.FreeHGlobal(hdrPtr);
+                    break;
+                }
+                Buf b = new Buf();
+                b.dataPtr = dataPtr;
+                b.hdrPtr = hdrPtr;
+                lock (gate) { live[hdrPtr] = b; }
+                res = waveOutWrite(hwo, hdrPtr, (uint)hdrSize);
+                if (res != 0)
+                {
+                    lock (gate) { live.Remove(hdrPtr); }
+                    waveOutUnprepareHeader(hwo, hdrPtr, (uint)hdrSize);
+                    Marshal.FreeHGlobal(dataPtr);
+                    Marshal.FreeHGlobal(hdrPtr);
+                    error = "write:" + res;
+                    break;
+                }
                 delivered += n;
-                res = waveOutWrite(hwo, ref b.hdr, (uint)Marshal.SizeOf<WHDR>());
             }
         }
         catch (Exception ex) { error = ex.GetType().Name + ":" + ex.Message; }
